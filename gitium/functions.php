@@ -244,11 +244,20 @@ function gitium_ignore_path( $path ) {
 	return true;
 }
 
+// In .git, so that every process working on the repository uses the same lock: with PrivateTmp,
+// PHP-FPM and WP-CLI can each have their own /tmp
+function gitium_merge_lock_path() {
+	return apply_filters( 'gitium_lock_path', GIT_DIR . '/.git/gitium-merge.lock' );
+}
+
 if ( ! function_exists( 'gitium_acquire_merge_lock' ) ) :
 	// $timeout: seconds to wait for the lock, by default the request's max_execution_time - 5 (at least 10)
 	function gitium_acquire_merge_lock( $timeout = null ) {
-		$gitium_lock_path   = apply_filters( 'gitium_lock_path', sys_get_temp_dir().'/.gitium-lock' );
-		$gitium_lock_handle = fopen( $gitium_lock_path, 'w+' );
+		$gitium_lock_path   = gitium_merge_lock_path();
+		$gitium_lock_handle = @fopen( $gitium_lock_path, 'w+' );
+		if ( ! $gitium_lock_handle ) {
+			return false;
+		}
 
 		$lock_timeout    = ( null !== $timeout ) ? (int) $timeout
 			: ( intval( ini_get( 'max_execution_time' ) ) > 10 ? intval( ini_get( 'max_execution_time' ) ) - 5 : 10 );
@@ -279,10 +288,20 @@ endif;
 function gitium_merge_and_push( $commits ) {
 	global $git;
 
-	$lock = gitium_acquire_merge_lock()
-		or trigger_error( 'Timeout when gitium lock was acquired', E_USER_WARNING );
+	// a short wait, so that the merge and the push have time to finish before the web request is
+	// killed; never merge without the lock, the merge is retried from WP-Cron instead
+	$lock = gitium_acquire_merge_lock( 10 );
+	if ( ! $lock ) {
+		$git->set_last_error( 'Another Gitium merge is in progress, this one will be retried in a minute' );
+		gitium_schedule_merge_retry();
+		return false;
+	}
+
+	// no other merge is running: a cherry-pick in progress was left by a merge that was killed
+	$git->recover_killed_merge();
 
 	if ( ! $git->fetch_ref() ) {
+		gitium_release_merge_lock( $lock );
 		return false;
 	}
 
@@ -407,6 +426,46 @@ function gitium_remove_stale_maintenance_file() {
 		unset( $GLOBALS['upgrading'] );
 	}
 }
+
+/*
+ * Retries a merge that couldn't get the lock, from WP-Cron. The webhook loads WordPress with SHORTINIT,
+ * without WP-Cron: there, an option asks the next request that loads WordPress to schedule it.
+ */
+function gitium_schedule_merge_retry() {
+	if ( ! function_exists( 'wp_schedule_single_event' ) ) {
+		update_option( 'gitium_merge_retry', time() );
+		return;
+	}
+	if ( ! wp_next_scheduled( 'gitium_merge_retry' ) ) {
+		wp_schedule_single_event( time() + MINUTE_IN_SECONDS, 'gitium_merge_retry' );
+	}
+}
+
+function gitium_schedule_requested_merge_retry() {
+	if ( get_option( 'gitium_merge_retry' ) ) {
+		delete_option( 'gitium_merge_retry' );
+		gitium_schedule_merge_retry();
+	}
+}
+add_action( 'init', 'gitium_schedule_requested_merge_retry' );
+
+// Commits the local changes and merges, like the webhook
+function gitium_merge_retry() {
+	global $git;
+
+	gitium_load_deploy_key();
+	$commits = array();
+	if ( $git->is_dirty() && $git->add() > 0 ) {
+		$commit = $git->commit( sprintf( 'Merged changes from %s on %s', php_uname( 'n' ), date( 'm.d.Y' ) ) );
+		if ( $commit ) {
+			$commits[] = $commit;
+		}
+	}
+	if ( ! gitium_merge_and_push( $commits ) ) {
+		error_log( 'gitium: the retried merge failed: ' . $git->get_last_error() );
+	}
+}
+add_action( 'gitium_merge_retry', 'gitium_merge_retry' );
 
 /*
  * Whether the changes of the last plugin or theme update were not pushed: the update was interrupted

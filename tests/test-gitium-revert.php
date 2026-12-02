@@ -85,7 +85,7 @@ class Test_Gitium_Revert extends Gitium_UnitTestCase {
 		$commit_hash = key( $git->get_last_commits( 1 ) );
 
 		// a separate handle on the lock file conflicts with gitium_acquire_merge_lock()
-		$lock_path   = apply_filters( 'gitium_lock_path', sys_get_temp_dir() . '/.gitium-lock' );
+		$lock_path   = gitium_merge_lock_path();
 		$lock_handle = fopen( $lock_path, 'w+' );
 		$this->assertTrue( flock( $lock_handle, LOCK_EX | LOCK_NB ) );
 

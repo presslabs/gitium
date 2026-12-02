@@ -83,6 +83,7 @@ register_activation_hook( __FILE__, '_gitium_make_ssh_git_file_exe' );
 function gitium_deactivation() {
 	delete_transient( 'gitium_git_version' );
 	wp_clear_scheduled_hook( 'gitium_remote_recheck' );
+	wp_clear_scheduled_hook( 'gitium_merge_retry' );
 }
 register_deactivation_hook( __FILE__, 'gitium_deactivation' );
 
@@ -96,10 +97,12 @@ function gitium_uninstall_hook() {
 	delete_transient( 'gitium_is_status_working' );
 	delete_transient( 'gitium_push_pending_check' );
 	wp_clear_scheduled_hook( 'gitium_remote_recheck' );
+	wp_clear_scheduled_hook( 'gitium_merge_retry' );
 
 	delete_option( 'gitium_keypair' );
 	delete_option( 'gitium_webhook_key' );
 	delete_option( 'gitium_push_pending' );
+	delete_option( 'gitium_merge_retry' );
 }
 register_uninstall_hook( __FILE__, 'gitium_uninstall_hook' );
 

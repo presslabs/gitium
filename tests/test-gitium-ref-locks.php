@@ -66,6 +66,7 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		);
 		$recent      = $this->_put_lock( 'refs/heads/master.lock', 10 );
 		$maintenance = $this->_put_lock( 'gitium-maintenance.lock', 900 );
+		$merge_lock  = $this->_put_lock( 'gitium-merge.lock', 900 );
 
 		$this->assertEquals( count( $stale ), $git->remove_stale_locks() );
 		foreach ( $stale as $lock ) {
@@ -73,8 +74,10 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		}
 		$this->assertTrue( file_exists( $recent ) );
 		$this->assertTrue( file_exists( $maintenance ) );
+		$this->assertTrue( file_exists( $merge_lock ) );
 		unlink( $recent );
 		unlink( $maintenance );
+		unlink( $merge_lock );
 	}
 
 	/**
@@ -262,18 +265,25 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		return gitium_merge_and_push( $commits );
 	}
 
+	// another request holding the merge lock: a separate handle on the lock file conflicts with it
+	private function _hold_merge_lock() {
+		$handle = fopen( gitium_merge_lock_path(), 'w+' );
+		$this->assertTrue( flock( $handle, LOCK_EX | LOCK_NB ) );
+		return $handle;
+	}
+
 	/**
-	 * A stale cherry-pick left with conflicts was ended by the commit of the local changes, done before
-	 * the merge, and its files were pushed with the conflict markers in them
+	 * A cherry-pick left with conflicts by a killed merge was ended by the commit of the local changes,
+	 * done before the merge, and its files were pushed with the conflict markers in them. The merge lock
+	 * is free, so no merge is running: it's aborted on the first git command of the request.
 	 */
-	function test_stale_cherry_pick_is_aborted_before_the_commit() {
+	function test_cherry_pick_of_killed_merge_is_aborted_before_the_commit() {
 		global $git;
 
 		$this->_add_changes_remotely( 'remote', true );
 		$this->_add_changes_locally( 'local', true );
 		$git->fetch_ref();
 		$this->assertNotEquals( 0, $this->_git( 'cherry-pick origin/master' ) );
-		$this->_put_lock( 'CHERRY_PICK_HEAD', 900 );
 		$this->_start_new_request();
 
 		$this->assertTrue( $this->_commit_and_merge(), 'Merge & push failed: ' . $git->get_last_error() );
@@ -287,7 +297,7 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 	 * A merge killed in the middle of its cherry-picks: the local branch gets all its commits back
 	 * from 'merge_local', and not only the ones picked before the merge was killed
 	 */
-	function test_stale_cherry_pick_of_killed_merge_restores_merge_local() {
+	function test_cherry_pick_of_killed_merge_restores_merge_local() {
 		global $git;
 
 		$this->_add_changes_remotely( 'remote', true );
@@ -302,7 +312,6 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		$this->_git( 'checkout -q -b master origin/master' );
 		$this->assertEquals( 0, $this->_git( 'cherry-pick merge_local~1' ) );
 		$this->assertNotEquals( 0, $this->_git( 'cherry-pick merge_local' ) );
-		$this->_put_lock( 'CHERRY_PICK_HEAD', 900 );
 		$this->_start_new_request();
 
 		$this->assertTrue( $this->_commit_and_merge(), 'Merge & push failed: ' . $git->get_last_error() );
@@ -313,25 +322,51 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 	}
 
 	/**
-	 * A recent cherry-pick may belong to a merge that is still running in another request: it's left
-	 * alone, and nothing is committed or merged until it ends or becomes stale
+	 * While another request holds the merge lock, its cherry-pick is left alone, nothing is committed
+	 * or merged, and the merge is retried from WP-Cron once the lock is free
 	 */
-	function test_recent_cherry_pick_is_left_alone() {
+	function test_merge_is_retried_when_another_merge_runs() {
 		global $git;
 
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
 		$this->_add_changes_remotely( 'remote', true );
 		$this->_add_changes_locally( 'local', true );
 		$git->fetch_ref();
 		$remote_head = $this->_rev_parse( $this->remote_repo, 'master' );
 		$this->assertNotEquals( 0, $this->_git( 'cherry-pick origin/master' ) );
-		$this->_put_lock( 'CHERRY_PICK_HEAD', 10 );
+		$lock = $this->_hold_merge_lock();
 		$this->_start_new_request();
 
 		$this->assertFalse( $this->_commit_and_merge() );
-		$this->assertContains( 'A merge is in progress', $git->get_last_error() );
+		$this->assertContains( 'Another Gitium merge is in progress', $git->get_last_error() );
 		$this->assertFileExists( "$this->git_dir/CHERRY_PICK_HEAD" );
 		$this->assertEquals( $remote_head, $this->_rev_parse( $this->remote_repo, 'master' ) );
-		$this->assertEquals( array( 'master' ), $this->_local_branches() );
-		$this->_git( 'cherry-pick --abort' );
+		$this->assertNotFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
+
+		// the other merge is over (here it was killed and left its cherry-pick)
+		flock( $lock, LOCK_UN );
+		fclose( $lock );
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
+		$this->_start_new_request();
+		do_action( 'gitium_merge_retry' );
+
+		$this->assertFileNotExists( "$this->git_dir/CHERRY_PICK_HEAD" );
+		$this->assertStringEqualsFile( $this->local_file, 'local' . PHP_EOL );
+		$this->assertEquals( $this->_rev_parse( $this->remote_repo, 'master' ), $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'HEAD' ) );
+		$this->assertFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
+	}
+
+	/**
+	 * The webhook (SHORTINIT, without WP-Cron) asks for the retry with an option
+	 */
+	function test_retry_requested_by_the_webhook_is_scheduled() {
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
+		update_option( 'gitium_merge_retry', time() );
+
+		gitium_schedule_requested_merge_retry();
+
+		$this->assertFalse( get_option( 'gitium_merge_retry' ) );
+		$this->assertNotFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
 	}
 }
