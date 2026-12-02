@@ -251,21 +251,87 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		$this->assertEquals( $merge_local, $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'merge_local' ) );
 	}
 
+	// what the webhook and the Status page do: commit the local changes, then merge and push
+	private function _commit_and_merge() {
+		global $git;
+
+		$commits = array();
+		if ( $git->is_dirty() && $git->add() > 0 ) {
+			$commits[] = $git->commit( 'Merged changes' );
+		}
+		return gitium_merge_and_push( $commits );
+	}
+
 	/**
-	 * A cherry-pick left in progress with conflicts made every checkout, so every merge, fail
+	 * A stale cherry-pick left with conflicts was ended by the commit of the local changes, done before
+	 * the merge, and its files were pushed with the conflict markers in them
 	 */
-	function test_merge_with_interrupted_cherry_pick() {
+	function test_stale_cherry_pick_is_aborted_before_the_commit() {
 		global $git;
 
 		$this->_add_changes_remotely( 'remote', true );
 		$this->_add_changes_locally( 'local', true );
 		$git->fetch_ref();
 		$this->assertNotEquals( 0, $this->_git( 'cherry-pick origin/master' ) );
-		$this->assertFileExists( dirname( WP_CONTENT_DIR ) . '/.git/CHERRY_PICK_HEAD' );
+		$this->_put_lock( 'CHERRY_PICK_HEAD', 900 );
+		$this->_start_new_request();
 
-		$this->assertTrue( gitium_merge_and_push( array() ), 'Merge & push failed: ' . $git->get_last_error() );
-		$this->assertFileNotExists( dirname( WP_CONTENT_DIR ) . '/.git/CHERRY_PICK_HEAD' );
+		$this->assertTrue( $this->_commit_and_merge(), 'Merge & push failed: ' . $git->get_last_error() );
+		$this->assertFileNotExists( "$this->git_dir/CHERRY_PICK_HEAD" );
+		$this->assertStringEqualsFile( $this->local_file, 'local' . PHP_EOL );
+		$this->assertEquals( $this->_rev_parse( $this->remote_repo, 'master' ), $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'HEAD' ) );
+		$this->assertNotContains( '<<<<<<<', shell_exec( 'git -C ' . escapeshellarg( $this->remote_repo ) . " show master:{$this->work_fname}" ) );
+	}
+
+	/**
+	 * A merge killed in the middle of its cherry-picks: the local branch gets all its commits back
+	 * from 'merge_local', and not only the ones picked before the merge was killed
+	 */
+	function test_stale_cherry_pick_of_killed_merge_restores_merge_local() {
+		global $git;
+
+		$this->_add_changes_remotely( 'remote', true );
+		$other = $this->_add_untracked_changes_locally( 'other' );
+		$git->add();
+		$git->commit( 'Add another file' );
+		$this->_add_changes_locally( 'local', true );
+		$git->fetch_ref();
+
+		// the merge was killed on the conflict of its second cherry-pick
+		$this->_git( 'branch -m merge_local' );
+		$this->_git( 'checkout -q -b master origin/master' );
+		$this->assertEquals( 0, $this->_git( 'cherry-pick merge_local~1' ) );
+		$this->assertNotEquals( 0, $this->_git( 'cherry-pick merge_local' ) );
+		$this->_put_lock( 'CHERRY_PICK_HEAD', 900 );
+		$this->_start_new_request();
+
+		$this->assertTrue( $this->_commit_and_merge(), 'Merge & push failed: ' . $git->get_last_error() );
 		$this->assertEquals( array( 'master' ), $this->_local_branches() );
 		$this->assertStringEqualsFile( $this->local_file, 'local' . PHP_EOL );
+		$this->assertStringEqualsFile( $other, 'other' . PHP_EOL );
+		$this->assertEquals( $this->_rev_parse( $this->remote_repo, 'master' ), $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'HEAD' ) );
+	}
+
+	/**
+	 * A recent cherry-pick may belong to a merge that is still running in another request: it's left
+	 * alone, and nothing is committed or merged until it ends or becomes stale
+	 */
+	function test_recent_cherry_pick_is_left_alone() {
+		global $git;
+
+		$this->_add_changes_remotely( 'remote', true );
+		$this->_add_changes_locally( 'local', true );
+		$git->fetch_ref();
+		$remote_head = $this->_rev_parse( $this->remote_repo, 'master' );
+		$this->assertNotEquals( 0, $this->_git( 'cherry-pick origin/master' ) );
+		$this->_put_lock( 'CHERRY_PICK_HEAD', 10 );
+		$this->_start_new_request();
+
+		$this->assertFalse( $this->_commit_and_merge() );
+		$this->assertContains( 'A merge is in progress', $git->get_last_error() );
+		$this->assertFileExists( "$this->git_dir/CHERRY_PICK_HEAD" );
+		$this->assertEquals( $remote_head, $this->_rev_parse( $this->remote_repo, 'master' ) );
+		$this->assertEquals( array( 'master' ), $this->_local_branches() );
+		$this->_git( 'cherry-pick --abort' );
 	}
 }

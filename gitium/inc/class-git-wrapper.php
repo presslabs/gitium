@@ -168,10 +168,12 @@ class Git_Wrapper {
 	}
 
 	protected function _call(...$args) {
-		// a git process killed with an earlier request can leave the index or a ref locked
+		// a git process killed with an earlier request can leave the index or a ref locked, and a merge
+		// killed in the middle can leave a cherry-pick in progress
 		if ( ! $this->locks_checked ) {
 			$this->locks_checked = true;
 			$this->remove_stale_locks();
+			$this->remove_stale_cherry_pick();
 		}
 
 		$args     = join( ' ', array_map( 'escapeshellarg', $args ) );
@@ -376,19 +378,15 @@ class Git_Wrapper {
 			$commits = $commits[0];
 		}
 
+		// a merge running in another request, or killed less than 10 minutes ago
+		if ( $this->_cherry_pick_in_progress() ) {
+			return false;
+		}
+
 		// get the remote branch, e.g. origin/master
 		$remote_branch = $this->get_remote_tracking_branch();
 		if ( ! $remote_branch ) {
 			return false; // the error of `git rev-parse @{u}` is kept, e.g. "no upstream configured"
-		}
-
-		// a merge killed in the middle of a cherry-pick leaves it in progress: every checkout would fail
-		if ( file_exists( $this->repo_dir . '/.git/CHERRY_PICK_HEAD' ) ) {
-			list( $return, ) = $this->_call( 'cherry-pick', '--abort' );
-			if ( $return != 0 ) {
-				return false;
-			}
-			error_log( 'gitium: aborted the cherry-pick left by a killed merge' );
 		}
 
 		// get the local branch
@@ -503,6 +501,15 @@ class Git_Wrapper {
 		return $local_branch;
 	}
 
+	private function _cherry_pick_in_progress() {
+		clearstatcache( true, $this->repo_dir . '/.git/CHERRY_PICK_HEAD' );
+		if ( ! file_exists( $this->repo_dir . '/.git/CHERRY_PICK_HEAD' ) ) {
+			return false;
+		}
+		$this->last_error = __( 'A merge is in progress, try again in 10 minutes', 'gitium' );
+		return true;
+	}
+
 	private function _branch_exists( $branch ) {
 		list( $return, ) = $this->_call( 'rev-parse', '--verify', '--quiet', "refs/heads/$branch" );
 		$this->last_error = null;
@@ -549,6 +556,12 @@ class Git_Wrapper {
 	function add(...$args) {
 		if ( 1 == count($args) && is_array( $args[0] ) ) {
 			$args = $args[0];
+		}
+
+		// staging the files of a cherry-pick in progress would let the next commit end it, with the
+		// conflict markers in the files (it's aborted only when stale, see remove_stale_cherry_pick())
+		if ( $this->_cherry_pick_in_progress() ) {
+			return 0;
 		}
 		$params = array_merge( array( 'add', '-n', '--all' ), $args );
 		list ( , $response ) = call_user_func_array( array( $this, '_call' ), $params );
@@ -811,6 +824,53 @@ class Git_Wrapper {
 			}
 		}
 		return $removed;
+	}
+
+	/**
+	 * Abort the cherry-pick that a merge killed with its request left in progress. It must run before
+	 * the callers of the merge commit the local changes: `git add --all` and `git commit` would end the
+	 * cherry-pick and commit its files with the conflict markers in them, which then get pushed.
+	 *
+	 * Like for the locks, it's stale when CHERRY_PICK_HEAD is older than $min_age: a merge that is
+	 * still running in another request (gitium_merge_and_push() goes on when it can't get the merge
+	 * lock) is left alone. When the 'merge_local' branch is still there, the merge died halfway: it
+	 * holds all the local commits, so it becomes the local branch again, like after a failed merge.
+	 *
+	 * Runs once per request, before the first git command. Returns true if the cherry-pick was aborted.
+	 */
+	function remove_stale_cherry_pick( $min_age = 600 ) {
+		$cherry_pick_head = $this->repo_dir . '/.git/CHERRY_PICK_HEAD';
+		clearstatcache( true, $cherry_pick_head );
+		if ( ! file_exists( $cherry_pick_head ) ) {
+			return false;
+		}
+
+		$age = time() - filemtime( $cherry_pick_head );
+		if ( $age < $min_age ) {
+			return false;
+		}
+
+		list( $return, ) = $this->_call( 'cherry-pick', '--abort' );
+		if ( $return != 0 ) {
+			error_log( 'gitium: could not abort the cherry-pick left by a killed merge: ' . $this->last_error );
+			return false;
+		}
+		error_log( "gitium: aborted the cherry-pick left by a killed merge ({$age}s old)" );
+
+		$local_branch = $this->get_local_branch();
+		if ( $local_branch && 'merge_local' != $local_branch && $this->_branch_exists( 'merge_local' ) ) {
+			// without -f, so that the uncommitted edits are kept (the checkout fails if they would be lost)
+			list( $return, ) = $this->_call( 'checkout', 'merge_local' );
+			if ( $return == 0 ) {
+				list( $return, ) = $this->_call( 'branch', '-M', $local_branch );
+			}
+			if ( $return == 0 ) {
+				error_log( "gitium: put back the local commits of the killed merge from 'merge_local' on '$local_branch'" );
+			} else {
+				error_log( "gitium: could not put back the 'merge_local' branch of the killed merge: " . $this->last_error );
+			}
+		}
+		return true;
 	}
 
 	private function _remove_stale_lock( $lock, $min_age ) {
