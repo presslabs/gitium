@@ -687,12 +687,22 @@ class Git_Wrapper {
 		if ( $this->_cherry_pick_in_progress() ) {
 			return 0;
 		}
+		// returns the number of files staged, 0 when git fails (e.g. the index.lock of another git
+		// process that is still running): the callers commit only when it's more than 0, and the
+		// error of git is kept for get_last_error()
 		$params = array_merge( array( 'add', '-n', '--all' ), $args );
-		list ( , $response ) = call_user_func_array( array( $this, '_call' ), $params );
-		$count = count( $response );
+		list ( $return, $response ) = call_user_func_array( array( $this, '_call' ), $params );
+		if ( 0 != $return ) {
+			return 0;
+		}
+		// only the files, not the warnings that git writes to stderr (e.g. about line endings)
+		$count = count( preg_grep( "/^(add|remove) '/", $response ) );
 
 		$params = array_merge( array( 'add', '--all' ), $args );
-		list ( , $response ) = call_user_func_array( array( $this, '_call' ), $params );
+		list ( $return, ) = call_user_func_array( array( $this, '_call' ), $params );
+		if ( 0 != $return ) {
+			return 0;
+		}
 
 		return $count;
 	}
