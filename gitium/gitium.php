@@ -83,6 +83,7 @@ register_activation_hook( __FILE__, '_gitium_make_ssh_git_file_exe' );
 function gitium_deactivation() {
 	delete_transient( 'gitium_git_version' );
 	wp_clear_scheduled_hook( 'gitium_remote_recheck' );
+	wp_clear_scheduled_hook( 'gitium_merge_retry' );
 }
 register_deactivation_hook( __FILE__, 'gitium_deactivation' );
 
@@ -96,10 +97,13 @@ function gitium_uninstall_hook() {
 	delete_transient( 'gitium_is_status_working' );
 	delete_transient( 'gitium_push_pending_check' );
 	wp_clear_scheduled_hook( 'gitium_remote_recheck' );
+	wp_clear_scheduled_hook( 'gitium_merge_retry' );
 
 	delete_option( 'gitium_keypair' );
 	delete_option( 'gitium_webhook_key' );
 	delete_option( 'gitium_push_pending' );
+	delete_option( 'gitium_merge_retry' );
+	delete_option( 'gitium_kept_merge_commits' );
 }
 register_uninstall_hook( __FILE__, 'gitium_uninstall_hook' );
 
@@ -435,6 +439,69 @@ function gitium_pending_push_notice() {
 	<?php
 }
 add_action( GITIUM_ADMIN_NOTICES_ACTION, 'gitium_pending_push_notice' );
+
+function gitium_kept_merge_commits_notice() {
+	global $git;
+
+	if ( ! current_user_can( GITIUM_MANAGE_OPTIONS_CAPABILITY ) ) {
+		return;
+	}
+	$result = get_transient( 'gitium_kept_merge_result_' . get_current_user_id() );
+	if ( $result ) {
+		delete_transient( 'gitium_kept_merge_result_' . get_current_user_id() );
+		list( $success, $message ) = $result; ?>
+		<div class="notice <?php echo $success ? 'notice-success' : 'notice-error'; ?>"><p>Gitium: <?php echo esc_html( $message ); ?></p></div>
+	<?php }
+
+	$kept = gitium_kept_merge_commits();
+	foreach ( $kept as $branch => $count ) :
+		$commits     = (array) $git->get_unmerged_commits( $branch );
+		$overwritten = $git->get_files_changed_on_both( $branch );
+		?>
+		<div class="notice notice-error">
+			<p><strong>Gitium: local commits of an interrupted merge were not merged.</strong></p>
+			<p>A merge was interrupted (e.g. the request took too long and was stopped by the server) and wasn't resumed within an hour. Its local commits were kept aside on the branch <code><?php echo esc_html( $branch ); ?></code> instead of being merged, because changes that old could overwrite newer changes of the remote repository.</p>
+				<ul>
+				<?php foreach ( $commits as $hash => $subject ) : ?>
+					<li><code><?php echo esc_html( substr( $hash, 0, 7 ) ); ?></code> <?php echo esc_html( $subject ); ?></li>
+				<?php endforeach; ?>
+				</ul>
+				<?php if ( $overwritten ) : ?>
+					<p>These files were changed on the remote repository since then. Merging replaces them with the versions of the kept commits:</p>
+					<ul>
+					<?php foreach ( $overwritten as $file ) : ?>
+						<li><code><?php echo esc_html( $file ); ?></code></li>
+					<?php endforeach; ?>
+					</ul>
+				<?php endif; ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="gitium_kept_merge_commits" />
+				<input type="hidden" name="branch" value="<?php echo esc_attr( $branch ); ?>" />
+				<?php wp_nonce_field( 'gitium_kept_merge_commits' ); ?>
+				<p><button type="submit" class="button-primary">Merge and push these commits</button></p>
+			</form>
+		</div>
+	<?php
+	endforeach;
+}
+add_action( GITIUM_ADMIN_NOTICES_ACTION, 'gitium_kept_merge_commits_notice' );
+
+// "Merge and push" button of the notice above
+function gitium_kept_merge_commits_action() {
+	if ( ! current_user_can( GITIUM_MANAGE_OPTIONS_CAPABILITY ) ) {
+		wp_die( 'Sorry, you are not allowed to do this.', 403 );
+	}
+	check_admin_referer( 'gitium_kept_merge_commits' );
+
+	// only a branch recorded as kept is accepted (see gitium_kept_merge_commits())
+	$branch = isset( $_POST['branch'] ) ? sanitize_text_field( wp_unslash( $_POST['branch'] ) ) : '';
+	gitium_load_deploy_key();
+	$result = gitium_merge_kept_commits( $branch );
+	set_transient( 'gitium_kept_merge_result_' . get_current_user_id(), $result, 5 * MINUTE_IN_SECONDS );
+	wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url() );
+	exit;
+}
+add_action( 'admin_post_gitium_kept_merge_commits', 'gitium_kept_merge_commits_action' );
 
 /*
  * Create a commit when a plugin is deleted through WP CLI.

@@ -106,6 +106,9 @@ class Git_Wrapper {
 	// stale locks are looked for once per request, before the first git command
 	private $locks_checked = false;
 
+	// the local commits of a merge killed longer ago are not replayed: see _restore_killed_merge()
+	const KILLED_MERGE_MAX_AGE = 3600;
+
 	function __construct( $repo_dir ) {
 		$this->repo_dir = $repo_dir;
 	}
@@ -168,10 +171,12 @@ class Git_Wrapper {
 	}
 
 	protected function _call(...$args) {
-		// a git process killed with an earlier request can leave the index or a ref locked
+		// a git process killed with an earlier request can leave the index or a ref locked, and a merge
+		// killed in the middle can leave a cherry-pick in progress
 		if ( ! $this->locks_checked ) {
 			$this->locks_checked = true;
 			$this->remove_stale_locks();
+			$this->check_killed_merge();
 		}
 
 		$args     = join( ' ', array_map( 'escapeshellarg', $args ) );
@@ -209,6 +214,10 @@ class Git_Wrapper {
 			$this->last_error = null;
 		}
 		return array( $return, $response );
+	}
+
+	function set_last_error( $error ) {
+		$this->last_error = $error;
 	}
 
 	function get_last_error() {
@@ -376,6 +385,11 @@ class Git_Wrapper {
 			$commits = $commits[0];
 		}
 
+		// a merge running in another request, or a cherry-pick that recover_killed_merge() couldn't abort
+		if ( $this->_cherry_pick_in_progress() ) {
+			return false;
+		}
+
 		// get the remote branch, e.g. origin/master
 		$remote_branch = $this->get_remote_tracking_branch();
 		if ( ! $remote_branch ) {
@@ -388,14 +402,41 @@ class Git_Wrapper {
 			return false;
 		}
 
-		// a 'merge_local' left by a merge that was killed would block the rename below: keep it aside
+		// a merge killed right after `git branch -m merge_local` leaves HEAD on 'merge_local': every
+		// merge would fail on it, so give the local branch its name back
+		if ( 'merge_local' == $local_branch ) {
+			$local_branch = $this->_recover_local_branch( $remote_branch );
+			if ( ! $local_branch ) {
+				return false;
+			}
+		}
+
+		// a 'merge_local' left by a merge that was killed would block the rename below: a recent one holds
+		// local commits that were not picked yet, so it becomes the local branch again; an older one is
+		// kept aside
 		if ( 'merge_local' != $local_branch && $this->_branch_exists( 'merge_local' ) ) {
+			$own_commits = $this->_restore_killed_merge( $local_branch, $remote_branch );
+			if ( null === $own_commits ) {
+				return false;
+			}
+			if ( is_array( $own_commits ) ) {
+				$commits = array_merge( $commits, $own_commits );
+			}
+		}
+		if ( 'merge_local' != $local_branch && $this->_branch_exists( 'merge_local' ) ) {
+			$unmerged = count( (array) $this->get_unmerged_commits( 'merge_local' ) );
+
 			$backup = 'merge_local-' . gmdate( 'YmdHis' );
 			list( $return, ) = $this->_call( 'branch', '-m', 'merge_local', $backup );
 			if ( $return != 0 ) {
 				return false;
 			}
-			error_log( "gitium: renamed the 'merge_local' branch left by a killed merge to '$backup'" );
+			if ( $unmerged > 0 ) {
+				error_log( "gitium: kept $unmerged local commits of an interrupted merge on the '$backup' branch, they are not merged and need to be checked by hand" );
+				do_action( 'gitium_kept_interrupted_merge_commits', $backup, $unmerged );
+			} else {
+				error_log( "gitium: renamed the 'merge_local' branch left by a killed merge to '$backup', its commits are merged" );
+			}
 		}
 
 		// get ahead commits
@@ -457,6 +498,142 @@ class Git_Wrapper {
 		$this->last_error = $last_error;
 	}
 
+	/**
+	 * Rename 'merge_local' (HEAD) back to the local branch of $remote_branch (origin/main -> main).
+	 * The killed merge may have already created that branch from the remote one: it's replaced only
+	 * if it has no commits of its own, otherwise it's left for someone to check by hand.
+	 * Returns the name of the local branch, or false.
+	 */
+	private function _recover_local_branch( $remote_branch ) {
+		$local_branch = preg_replace( '#^[^/]+/#', '', $remote_branch );
+
+		if ( $this->_branch_exists( $local_branch ) ) {
+			list( $return, $response ) = $this->_call( 'rev-list', '--count', "$remote_branch..$local_branch" );
+			if ( $return != 0 ) {
+				return false;
+			}
+			if ( 0 != (int) $response[0] ) {
+				$this->last_error = sprintf( __( "HEAD is on the 'merge_local' branch of an interrupted merge and the '%s' branch has commits that are not on the remote; it needs to be checked by hand", 'gitium' ), $local_branch );
+				return false;
+			}
+		}
+
+		list( $return, ) = $this->_call( 'branch', '-M', $local_branch );
+		if ( $return != 0 ) {
+			return false;
+		}
+		error_log( "gitium: renamed the 'merge_local' branch left by a killed merge back to '$local_branch'" );
+		return $local_branch;
+	}
+
+	/**
+	 * Put back the 'merge_local' branch of a merge killed in the last hour, when it holds local commits
+	 * that were not picked on $local_branch yet: the merge was killed between its cherry-picks, or its
+	 * cherry-pick in progress was aborted. Without it the merge would keep it aside and push without them.
+	 *
+	 * An older 'merge_local' (or a packed one, after `git gc`) is left to be kept aside: replaying old
+	 * commits with accept-mine could overwrite newer files of the remote.
+	 *
+	 * Returns the commits of $local_branch made since then (e.g. the local changes committed before this
+	 * merge), to be picked after the ones of 'merge_local'; false when there is nothing to put back; null
+	 * when it couldn't be put back, with the error kept: the merge must stop, not lose the commits.
+	 */
+	private function _restore_killed_merge( $local_branch, $remote_branch ) {
+		$age = $this->_merge_local_age();
+		if ( false === $age || $age > self::KILLED_MERGE_MAX_AGE ) {
+			return false;
+		}
+
+		// the commits of 'merge_local' that are not on the local branch
+		list( $return, $response ) = $this->_call( 'cherry', $local_branch, 'merge_local' );
+		if ( $return != 0 ) {
+			return null;
+		}
+		if ( ! preg_grep( '/^\+ /', $response ) ) {
+			return false;
+		}
+
+		// the commits of the local branch that are neither on the remote nor in 'merge_local'
+		list( $return, $response ) = $this->_call( 'cherry', 'merge_local', $local_branch, $remote_branch );
+		if ( $return != 0 ) {
+			return null;
+		}
+		$own_commits = array();
+		foreach ( $response as $line ) {
+			if ( '+ ' == substr( $line, 0, 2 ) ) {
+				$own_commits[] = substr( $line, 2 );
+			}
+		}
+
+		// without -f, so that the uncommitted edits are kept (the checkout fails if they would be lost)
+		list( $return, ) = $this->_call( 'checkout', 'merge_local' );
+		if ( $return == 0 ) {
+			list( $return, ) = $this->_call( 'branch', '-M', $local_branch );
+		}
+		if ( $return != 0 ) {
+			$this->last_error = sprintf( __( "The local commits of an interrupted merge are on the 'merge_local' branch and could not be put back on '%s'; it needs to be checked by hand: %s", 'gitium' ), $local_branch, $this->last_error );
+			return null;
+		}
+		error_log( "gitium: put back the local commits of a killed merge from 'merge_local' on '$local_branch'" );
+		return $own_commits;
+	}
+
+	private function _cherry_pick_in_progress() {
+		clearstatcache( true, $this->repo_dir . '/.git/CHERRY_PICK_HEAD' );
+		if ( ! file_exists( $this->repo_dir . '/.git/CHERRY_PICK_HEAD' ) ) {
+			return false;
+		}
+		$this->last_error = __( 'A merge is in progress, try again in a few minutes', 'gitium' );
+		return true;
+	}
+
+	function branch_exists( $branch ) {
+		return $this->_branch_exists( $branch );
+	}
+
+	function delete_branch( $branch ) {
+		list( $return, ) = $this->_call( 'branch', '-D', $branch );
+		return ( 0 == $return );
+	}
+
+	// The commits of $branch that are not on the local branch (compared by their changes), oldest first:
+	// array( hash => subject ), or false
+	function get_unmerged_commits( $branch ) {
+		list( $return, $response ) = $this->_call( 'cherry', '-v', 'HEAD', $branch );
+		if ( 0 != $return ) {
+			return false;
+		}
+		$commits = array();
+		foreach ( $response as $line ) {
+			if ( preg_match( '/^\+ ([0-9a-f]{40}) ?(.*)$/', $line, $match ) ) {
+				$commits[ $match[1] ] = $match[2];
+			}
+		}
+		return $commits;
+	}
+
+	// The files that the unmerged commits of $branch change and that were changed on the remote branch
+	// since $branch was made: merging them with accept-mine replaces the newer versions of the remote
+	function get_files_changed_on_both( $branch ) {
+		$remote_branch = $this->get_remote_tracking_branch();
+		$commits       = $this->get_unmerged_commits( $branch );
+		if ( ! $remote_branch || empty( $commits ) ) {
+			return array();
+		}
+		list( $return, $response ) = $this->_call( 'merge-base', $branch, $remote_branch );
+		if ( 0 != $return ) {
+			return array();
+		}
+		list( , $remote_files ) = $this->_call( 'diff', '--name-only', $response[0], $remote_branch );
+
+		$files = array();
+		foreach ( array_keys( $commits ) as $commit ) {
+			list( , $changed ) = $this->_call( 'diff-tree', '--no-commit-id', '--name-only', '-r', $commit );
+			$files = array_merge( $files, $changed );
+		}
+		return array_values( array_intersect( array_unique( $files ), $remote_files ) );
+	}
+
 	private function _branch_exists( $branch ) {
 		list( $return, ) = $this->_call( 'rev-parse', '--verify', '--quiet', "refs/heads/$branch" );
 		$this->last_error = null;
@@ -503,6 +680,12 @@ class Git_Wrapper {
 	function add(...$args) {
 		if ( 1 == count($args) && is_array( $args[0] ) ) {
 			$args = $args[0];
+		}
+
+		// staging the files of a cherry-pick in progress would let the next commit end it, with the
+		// conflict markers in the files (it's aborted once its merge is over, see check_killed_merge())
+		if ( $this->_cherry_pick_in_progress() ) {
+			return 0;
 		}
 		$params = array_merge( array( 'add', '-n', '--all' ), $args );
 		list ( , $response ) = call_user_func_array( array( $this, '_call' ), $params );
@@ -765,6 +948,70 @@ class Git_Wrapper {
 			}
 		}
 		return $removed;
+	}
+
+	/**
+	 * Look for what a merge killed with its request leaves: a cherry-pick in progress, a 'merge_local'
+	 * branch (HEAD on it, or next to the half-merged local branch).
+	 *
+	 * The cherry-pick is aborted right away. It must be before the callers of the merge commit the local
+	 * changes: `git add --all` and `git commit` would end the cherry-pick and commit its files with the
+	 * conflict markers in them, which then get pushed. For 'merge_local', the merge is retried from WP-Cron
+	 * without waiting for the next deploy: it puts back the local commits that were not merged yet, which
+	 * it does only for a merge killed less than KILLED_MERGE_MAX_AGE ago.
+	 *
+	 * The merge lock tells whether a merge is still running: the system releases it when the process is
+	 * killed. A merge that holds the lock calls recover_killed_merge() itself. It's only as reliable as
+	 * the lock: every request must use the same lock file (see gitium_merge_lock_path()).
+	 *
+	 * Runs once per request, before the first git command. Returns true if a cherry-pick was aborted.
+	 */
+	function check_killed_merge() {
+		$cherry_pick = file_exists( $this->repo_dir . '/.git/CHERRY_PICK_HEAD' );
+		$merge_local = $this->_merge_local_age();
+		$merge_local = ( false !== $merge_local && $merge_local <= self::KILLED_MERGE_MAX_AGE );
+		if ( ( ! $cherry_pick && ! $merge_local ) || ! function_exists( 'gitium_acquire_merge_lock' ) ) {
+			return false;
+		}
+		$lock = gitium_acquire_merge_lock( 0 );
+		if ( ! $lock ) {
+			return false; // a merge is running
+		}
+		$recovered = $cherry_pick ? $this->recover_killed_merge() : false;
+		gitium_release_merge_lock( $lock );
+
+		if ( $merge_local && function_exists( 'gitium_schedule_merge_retry' ) ) {
+			gitium_schedule_merge_retry();
+		}
+		return ( true === $recovered );
+	}
+
+	// Seconds since 'merge_local' was created by `git branch -m`, false if there is none or it's packed
+	private function _merge_local_age() {
+		$ref = $this->repo_dir . '/.git/refs/heads/merge_local';
+		clearstatcache( true, $ref );
+		return file_exists( $ref ) ? time() - filemtime( $ref ) : false;
+	}
+
+	/**
+	 * Abort a cherry-pick left in progress by a merge that was killed, to be called under the merge
+	 * lock. The local commits it didn't pick are put back by the next merge (see _restore_killed_merge()).
+	 * Returns true if it was aborted, false if there was none, null if it couldn't be aborted.
+	 */
+	function recover_killed_merge() {
+		clearstatcache( true, $this->repo_dir . '/.git/CHERRY_PICK_HEAD' );
+		if ( ! file_exists( $this->repo_dir . '/.git/CHERRY_PICK_HEAD' ) ) {
+			return false;
+		}
+
+		list( $return, ) = $this->_call( 'cherry-pick', '--abort' );
+		if ( $return != 0 ) {
+			$this->last_error = __( 'The cherry-pick left by an interrupted merge could not be aborted; it needs to be checked by hand: ', 'gitium' ) . $this->last_error;
+			error_log( 'gitium: ' . $this->last_error );
+			return null;
+		}
+		error_log( 'gitium: aborted the cherry-pick left by a killed merge' );
+		return true;
 	}
 
 	private function _remove_stale_lock( $lock, $min_age ) {
