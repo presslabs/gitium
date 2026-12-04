@@ -248,7 +248,10 @@ if ( ! function_exists( 'gitium_acquire_merge_lock' ) ) :
 	// $timeout: seconds to wait for the lock, by default the request's max_execution_time - 5 (at least 10)
 	function gitium_acquire_merge_lock( $timeout = null ) {
 		$gitium_lock_path   = apply_filters( 'gitium_lock_path', sys_get_temp_dir().'/.gitium-lock' );
-		$gitium_lock_handle = fopen( $gitium_lock_path, 'w+' );
+		$gitium_lock_handle = @fopen( $gitium_lock_path, 'w+' );
+		if ( ! $gitium_lock_handle ) {
+			return false;
+		}
 
 		$lock_timeout    = ( null !== $timeout ) ? (int) $timeout
 			: ( intval( ini_get( 'max_execution_time' ) ) > 10 ? intval( ini_get( 'max_execution_time' ) ) - 5 : 10 );
@@ -279,10 +282,15 @@ endif;
 function gitium_merge_and_push( $commits ) {
 	global $git;
 
-	$lock = gitium_acquire_merge_lock()
-		or trigger_error( 'Timeout when gitium lock was acquired', E_USER_WARNING );
+	// never merge without the lock: two merges at once break the repository
+	$lock = gitium_acquire_merge_lock();
+	if ( ! $lock ) {
+		trigger_error( 'Timeout when gitium lock was acquired', E_USER_WARNING );
+		return false;
+	}
 
 	if ( ! $git->fetch_ref() ) {
+		gitium_release_merge_lock( $lock );
 		return false;
 	}
 
