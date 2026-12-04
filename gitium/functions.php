@@ -21,6 +21,14 @@
  * @package         Gitium
  */
 
+// The webhooks load WordPress with SHORTINIT, which stops before l10n.php: the messages of Gitium
+// are then shown untranslated, instead of a fatal error
+if ( ! function_exists( '__' ) ) {
+	function __( $text, $domain = 'default' ) {
+		return $text;
+	}
+}
+
 function gitium_error_log( $message ) {
 	if ( ! defined( 'WP_DEBUG' ) || ! WP_DEBUG ) { return; }
 	error_log( "gitium_error_log: $message" );
@@ -244,10 +252,10 @@ function gitium_ignore_path( $path ) {
 	return true;
 }
 
-// In .git, so that every process working on the repository uses the same lock: with PrivateTmp,
-// PHP-FPM and WP-CLI can each have their own /tmp
+// The default must stay the same for every request: the webhook (SHORTINIT) doesn't load the plugins
+// that can change it with the filter, and a merge must never run beside one holding another lock
 function gitium_merge_lock_path() {
-	return apply_filters( 'gitium_lock_path', GIT_DIR . '/.git/gitium-merge.lock' );
+	return apply_filters( 'gitium_lock_path', sys_get_temp_dir() . '/.gitium-lock' );
 }
 
 if ( ! function_exists( 'gitium_acquire_merge_lock' ) ) :

@@ -799,10 +799,10 @@ class Git_Wrapper {
 		$git_dir = $this->repo_dir . '/.git';
 
 		// the locks of the index, HEAD, ORIG_HEAD, CHERRY_PICK_HEAD, config, packed-refs, shallow...
-		// but not the ones Gitium holds with flock() while it merges or updates plugins and themes
+		// but not the one Gitium holds with flock() while it updates plugins and themes
 		$locks = array();
 		foreach ( glob( "$git_dir/*.lock" ) ?: array() as $lock ) {
-			if ( 0 !== strpos( basename( $lock ), 'gitium-' ) ) {
+			if ( 'gitium-maintenance.lock' != basename( $lock ) ) {
 				$locks[] = $lock;
 			}
 		}

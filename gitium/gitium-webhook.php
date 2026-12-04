@@ -53,13 +53,6 @@ if ($wordpress_loader) {
     die('Error: Unable to locate wp-load.php. Please verify your WordPress installation.');
 }
 
-// SHORTINIT stops WordPress before l10n.php is loaded: the messages are shown untranslated
-if ( ! function_exists( '__' ) ) {
-	function __( $text, $domain = 'default' ) {
-		return $text;
-	}
-}
-
 require_once __DIR__ . '/functions.php';
 require_once __DIR__ . '/inc/class-git-wrapper.php';
 

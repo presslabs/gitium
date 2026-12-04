@@ -66,7 +66,6 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		);
 		$recent      = $this->_put_lock( 'refs/heads/master.lock', 10 );
 		$maintenance = $this->_put_lock( 'gitium-maintenance.lock', 900 );
-		$merge_lock  = $this->_put_lock( 'gitium-merge.lock', 900 );
 
 		$this->assertEquals( count( $stale ), $git->remove_stale_locks() );
 		foreach ( $stale as $lock ) {
@@ -74,10 +73,8 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		}
 		$this->assertTrue( file_exists( $recent ) );
 		$this->assertTrue( file_exists( $maintenance ) );
-		$this->assertTrue( file_exists( $merge_lock ) );
 		unlink( $recent );
 		unlink( $maintenance );
-		unlink( $merge_lock );
 	}
 
 	/**
