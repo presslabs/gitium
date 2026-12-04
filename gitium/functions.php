@@ -327,10 +327,14 @@ function gitium_merge_and_push( $commits ) {
 
 	$merge_status = $git->merge_with_accept_mine( $commits );
 
+	// don't push a branch that wasn't merged: it would be rejected and hide the merge error.
+	// Push before releasing the lock: a merge waiting for it would otherwise fetch while this push
+	// is still on its way, rebuild these commits on the old remote branch and get its push rejected
+	// (or get this one rejected), leaving the local branch diverged from the remote.
+	$pushed = $merge_status && $git->push();
+
 	gitium_release_merge_lock( $lock );
 
-	// don't push a branch that wasn't merged: it would be rejected and hide the merge error
-	$pushed = $merge_status && $git->push();
 	if ( $pushed ) {
 		delete_option( 'gitium_push_pending' );
 		delete_transient( 'gitium_push_pending_check' );
