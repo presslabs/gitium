@@ -102,6 +102,7 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 	function test_merge_fails_with_recent_merge_local_lock() {
 		global $git;
 
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
 		$this->_add_changes_remotely( 'remote', true );
 		$this->_add_changes_locally( 'local', true );
 		$local_head  = $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'HEAD' );
@@ -114,7 +115,50 @@ class Test_Gitium_Ref_Locks extends Gitium_UnitTestCase {
 		$this->assertEquals( $local_head, $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'HEAD' ) );
 		$this->assertEquals( $remote_head, $this->_rev_parse( $this->remote_repo, 'master' ) );
 		$this->assertEquals( array( 'master' ), $this->_local_branches() );
+		$this->assertNotFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
 		unlink( $lock );
+	}
+
+	/**
+	 * An index.lock held by a git command of another process (e.g. a WP-CLI commit, made outside the
+	 * merge lock) stops the merge cleanly: it's retried from WP-Cron, so it doesn't wait for the next
+	 * deploy or update
+	 */
+	function test_merge_stopped_by_a_held_index_lock_is_retried() {
+		global $git;
+
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
+		$this->_add_changes_remotely( 'remote', true );
+		$this->_add_changes_locally( 'local', true );
+		$remote_head = $this->_rev_parse( $this->remote_repo, 'master' );
+		$lock        = $this->_put_lock( 'index.lock', 10 );
+
+		$this->assertFalse( gitium_merge_and_push( array() ) );
+		$this->assertContains( "index.lock': File exists", $git->get_last_error() );
+		$this->assertEquals( $remote_head, $this->_rev_parse( $this->remote_repo, 'master' ) );
+		$this->assertEquals( array( 'master' ), $this->_local_branches() );
+		$this->assertNotFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
+
+		// the other git command is over
+		unlink( $lock );
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
+		$this->_start_new_request();
+		do_action( 'gitium_merge_retry' );
+
+		$this->assertStringEqualsFile( $this->local_file, 'local' . PHP_EOL );
+		$this->assertEquals( $this->_rev_parse( $this->remote_repo, 'master' ), $this->_rev_parse( dirname( WP_CONTENT_DIR ), 'HEAD' ) );
+		$this->assertFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
+	}
+
+	// a merge that fails for another reason isn't retried: it would fail again every minute
+	function test_merge_failure_without_a_held_lock_is_not_retried() {
+		global $git;
+
+		wp_clear_scheduled_hook( 'gitium_merge_retry' );
+		$git->set_last_error( 'fatal: Could not read from remote repository.' );
+		gitium_retry_if_git_lock_held();
+
+		$this->assertFalse( wp_next_scheduled( 'gitium_merge_retry' ) );
 	}
 
 	/**

@@ -21,12 +21,12 @@
  * @package         Gitium
  */
 
-// The webhooks load WordPress with SHORTINIT, which stops before l10n.php: the messages of Gitium
-// are then shown untranslated, instead of a fatal error
-if ( ! function_exists( '__' ) ) {
-	function __( $text, $domain = 'default' ) {
-		return $text;
-	}
+// The webhooks load WordPress with SHORTINIT, which stops before l10n.php: load it like core does on
+// its early error paths, so that the messages of Gitium don't die with "Call to undefined function
+// __()". Not a __() of our own: core loads l10n.php itself on some error paths (e.g.
+// wpdb::print_error()), which would then die with "Cannot redeclare __()" instead of the DB error.
+if ( ! function_exists( '__' ) && function_exists( 'wp_load_translations_early' ) ) {
+	wp_load_translations_early();
 }
 
 function gitium_error_log( $message ) {
@@ -317,11 +317,13 @@ function gitium_merge_and_push( $commits ) {
 	// no other merge is running: a cherry-pick in progress was left by a merge that was killed
 	if ( null === $git->recover_killed_merge() ) {
 		gitium_release_merge_lock( $lock );
+		gitium_retry_if_git_lock_held();
 		return false;
 	}
 
 	if ( ! $git->fetch_ref() ) {
 		gitium_release_merge_lock( $lock );
+		gitium_retry_if_git_lock_held();
 		return false;
 	}
 
@@ -338,8 +340,27 @@ function gitium_merge_and_push( $commits ) {
 	if ( $pushed ) {
 		delete_option( 'gitium_push_pending' );
 		delete_transient( 'gitium_push_pending_check' );
+	} else {
+		gitium_retry_if_git_lock_held();
 	}
 	return $pushed;
+}
+
+/*
+ * A git command of another process held one of the locks of git, e.g. `.git/index.lock` of a commit made
+ * by WP-CLI outside the merge lock: the merge stopped cleanly, but nothing would merge again until the
+ * next deploy or update. Retry it from WP-Cron. A lock left by a killed git is removed after 10 minutes
+ * (see Git_Wrapper::remove_stale_locks()), so the retries end.
+ */
+function gitium_retry_if_git_lock_held() {
+	global $git;
+
+	$error = (string) $git->get_last_error();
+	if ( false === strpos( $error, ".lock': File exists" ) ) {
+		return;
+	}
+	error_log( 'gitium: the merge stopped on a git lock held by another process, it will be retried: ' . $error );
+	gitium_schedule_merge_retry();
 }
 
 /*
