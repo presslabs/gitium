@@ -268,8 +268,11 @@ function gitium_auto_push( $msg_prepend = '' ) {
 		return;
 	$git->set_key( $git_private_key );
 
-	$commits = gitium_group_commit_modified_plugins_and_themes( $msg_prepend );
-	gitium_merge_and_push( $commits );
+	// committed under the merge lock: the auto-push requests of a bulk delete and the webhook can run at
+	// the same time, and a commit made while another request merges could fail on the index.lock of git
+	gitium_merge_and_push( function() use ( $msg_prepend ) {
+		return gitium_group_commit_modified_plugins_and_themes( $msg_prepend );
+	} );
 	gitium_update_versions();
 }
 add_action( 'upgrader_process_complete', 'gitium_auto_push', 11, 0 );
@@ -297,31 +300,38 @@ add_action( 'load-plugins.php', 'gitium_check_for_plugin_deletions' );
 add_action( 'wp_ajax_wp-plugin-delete-success', 'gitium_auto_push' );
 add_action( 'wp_ajax_wp-theme-delete-success', 'gitium_auto_push' );
 
-function gitium_wp_plugin_delete_success() {
+/*
+ * A plugin or theme deleted from its list is pushed by an Ajax request. A bulk delete deletes the items one
+ * after the other: the push is requested once, when the last one is deleted, not once per item. The
+ * requests of every item ran at the same time and waited for the merge lock, so most of them timed out
+ * and their commits were left on the site, or committed later as "Merged changes from ...".
+ */
+function gitium_push_after_delete_script() {
 ?>
 	<script type='text/javascript'>
-			jQuery(document).ready(function() {
-					jQuery(document).on( 'wp-plugin-delete-success', function() {
-							jQuery.post(ajaxurl, data={'action': 'wp-plugin-delete-success'});
-					});
-			});
+		jQuery( function( $ ) {
+			$.each( [ 'plugin', 'theme' ], function( i, type ) {
+				var deleted = false;
+				$( document ).on( 'wp-' + type + '-delete-success wp-' + type + '-delete-error credential-modal-cancel', function( event ) {
+					if ( 'wp-' + type + '-delete-success' === event.type ) {
+						deleted = true;
+					}
+					// after wp.updates.ajaxAlways(), which starts the next delete of the queue
+					setTimeout( function() {
+						var updates = window.wp && wp.updates;
+						if ( ! deleted || ( updates && ( updates.ajaxLocked || updates.queue.length ) ) ) {
+							return;
+						}
+						deleted = false;
+						$.post( ajaxurl, { action: 'wp-' + type + '-delete-success' } );
+					}, 0 );
+				} );
+			} );
+		} );
 	</script>
 <?php
 }
-add_action( 'admin_head', 'gitium_wp_plugin_delete_success' );
-
-function gitium_wp_theme_delete_success() {
-?>
-	<script type='text/javascript'>
-			jQuery(document).ready(function() {
-					jQuery(document).on( 'wp-theme-delete-success', function() {
-							jQuery.post(ajaxurl, data={'action': 'wp-theme-delete-success'});
-					});
-			});
-	</script>
-<?php
-}
-add_action( 'admin_head', 'gitium_wp_theme_delete_success' );
+add_action( 'admin_head', 'gitium_push_after_delete_script' );
 
 function gitium_check_for_themes_deletions() { // Handle theme deletion
 	if ( isset( $_GET['deleted'] ) && 'true' == $_GET['deleted'] ) {

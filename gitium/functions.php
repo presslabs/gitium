@@ -295,7 +295,12 @@ if ( ! function_exists( 'gitium_release_merge_lock' ) ) :
 	}
 endif;
 
-// Merges the commits with remote and pushes them back
+/*
+ * Merges the commits with remote and pushes them back. $commits is the list of commits to merge, or a
+ * Closure that makes them and returns that list: it's called under the merge lock, so that no git
+ * command of another request (e.g. the auto-push of the next plugin of a bulk delete) runs while the
+ * local changes are committed, and a commit can't be made during the merge.
+ */
 function gitium_merge_and_push( $commits ) {
 	global $git;
 
@@ -319,6 +324,10 @@ function gitium_merge_and_push( $commits ) {
 		gitium_release_merge_lock( $lock );
 		gitium_retry_if_git_lock_held();
 		return false;
+	}
+
+	if ( $commits instanceof Closure ) {
+		$commits = (array) $commits();
 	}
 
 	if ( ! $git->fetch_ref() ) {
@@ -494,18 +503,17 @@ function gitium_schedule_requested_merge_retry() {
 }
 add_action( 'init', 'gitium_schedule_requested_merge_retry' );
 
-// Commits the local changes and merges, like the webhook
+/*
+ * Commits the local changes and merges. The changes are committed by plugin and theme, like the auto-push
+ * does: a retried auto-push (e.g. a plugin deleted while another merge ran) keeps its commit messages.
+ */
 function gitium_merge_retry() {
 	global $git;
 
 	gitium_load_deploy_key();
-	$commits = array();
-	if ( $git->is_dirty() && $git->add() > 0 ) {
-		$commit = $git->commit( sprintf( 'Merged changes from %s on %s', php_uname( 'n' ), date( 'm.d.Y' ) ) );
-		if ( $commit ) {
-			$commits[] = $commit;
-		}
-	}
+	$commits = function() {
+		return gitium_group_commit_modified_plugins_and_themes();
+	};
 	if ( gitium_merge_and_push( $commits ) ) {
 		error_log( 'gitium: the retried merge was pushed' );
 	} else {
