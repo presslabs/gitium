@@ -637,7 +637,7 @@ function _gitium_ssh_encode_buffer( $buffer ) {
 function _gitium_generate_keypair() {
 	$rsa_key = openssl_pkey_new(
 		array(
-			'private_key_bits' => 2048,
+			'private_key_bits' => 4096, // GitHub rejects RSA keys shorter than 3072 bits
 			'private_key_type' => OPENSSL_KEYTYPE_RSA,
 		)
 	);
