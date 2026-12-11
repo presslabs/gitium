@@ -83,6 +83,7 @@ register_activation_hook( __FILE__, '_gitium_make_ssh_git_file_exe' );
 function gitium_deactivation() {
 	delete_transient( 'gitium_git_version' );
 	wp_clear_scheduled_hook( 'gitium_remote_recheck' );
+	wp_clear_scheduled_hook( 'gitium_merge_retry' );
 }
 register_deactivation_hook( __FILE__, 'gitium_deactivation' );
 
@@ -96,10 +97,13 @@ function gitium_uninstall_hook() {
 	delete_transient( 'gitium_is_status_working' );
 	delete_transient( 'gitium_push_pending_check' );
 	wp_clear_scheduled_hook( 'gitium_remote_recheck' );
+	wp_clear_scheduled_hook( 'gitium_merge_retry' );
 
 	delete_option( 'gitium_keypair' );
 	delete_option( 'gitium_webhook_key' );
 	delete_option( 'gitium_push_pending' );
+	delete_option( 'gitium_merge_retry' );
+	delete_option( 'gitium_kept_merge_commits' );
 }
 register_uninstall_hook( __FILE__, 'gitium_uninstall_hook' );
 
@@ -264,8 +268,11 @@ function gitium_auto_push( $msg_prepend = '' ) {
 		return;
 	$git->set_key( $git_private_key );
 
-	$commits = gitium_group_commit_modified_plugins_and_themes( $msg_prepend );
-	gitium_merge_and_push( $commits );
+	// committed under the merge lock: the auto-push requests of a bulk delete and the webhook can run at
+	// the same time, and a commit made while another request merges could fail on the index.lock of git
+	gitium_merge_and_push( function() use ( $msg_prepend ) {
+		return gitium_group_commit_modified_plugins_and_themes( $msg_prepend );
+	} );
 	gitium_update_versions();
 }
 add_action( 'upgrader_process_complete', 'gitium_auto_push', 11, 0 );
@@ -293,31 +300,38 @@ add_action( 'load-plugins.php', 'gitium_check_for_plugin_deletions' );
 add_action( 'wp_ajax_wp-plugin-delete-success', 'gitium_auto_push' );
 add_action( 'wp_ajax_wp-theme-delete-success', 'gitium_auto_push' );
 
-function gitium_wp_plugin_delete_success() {
+/*
+ * A plugin or theme deleted from its list is pushed by an Ajax request. A bulk delete deletes the items one
+ * after the other: the push is requested once, when the last one is deleted, not once per item. The
+ * requests of every item ran at the same time and waited for the merge lock, so most of them timed out
+ * and their commits were left on the site, or committed later as "Merged changes from ...".
+ */
+function gitium_push_after_delete_script() {
 ?>
 	<script type='text/javascript'>
-			jQuery(document).ready(function() {
-					jQuery(document).on( 'wp-plugin-delete-success', function() {
-							jQuery.post(ajaxurl, data={'action': 'wp-plugin-delete-success'});
-					});
-			});
+		jQuery( function( $ ) {
+			$.each( [ 'plugin', 'theme' ], function( i, type ) {
+				var deleted = false;
+				$( document ).on( 'wp-' + type + '-delete-success wp-' + type + '-delete-error credential-modal-cancel', function( event ) {
+					if ( 'wp-' + type + '-delete-success' === event.type ) {
+						deleted = true;
+					}
+					// after wp.updates.ajaxAlways(), which starts the next delete of the queue
+					setTimeout( function() {
+						var updates = window.wp && wp.updates;
+						if ( ! deleted || ( updates && ( updates.ajaxLocked || updates.queue.length ) ) ) {
+							return;
+						}
+						deleted = false;
+						$.post( ajaxurl, { action: 'wp-' + type + '-delete-success' } );
+					}, 0 );
+				} );
+			} );
+		} );
 	</script>
 <?php
 }
-add_action( 'admin_head', 'gitium_wp_plugin_delete_success' );
-
-function gitium_wp_theme_delete_success() {
-?>
-	<script type='text/javascript'>
-			jQuery(document).ready(function() {
-					jQuery(document).on( 'wp-theme-delete-success', function() {
-							jQuery.post(ajaxurl, data={'action': 'wp-theme-delete-success'});
-					});
-			});
-	</script>
-<?php
-}
-add_action( 'admin_head', 'gitium_wp_theme_delete_success' );
+add_action( 'admin_head', 'gitium_push_after_delete_script' );
 
 function gitium_check_for_themes_deletions() { // Handle theme deletion
 	if ( isset( $_GET['deleted'] ) && 'true' == $_GET['deleted'] ) {
@@ -435,6 +449,69 @@ function gitium_pending_push_notice() {
 	<?php
 }
 add_action( GITIUM_ADMIN_NOTICES_ACTION, 'gitium_pending_push_notice' );
+
+function gitium_kept_merge_commits_notice() {
+	global $git;
+
+	if ( ! current_user_can( GITIUM_MANAGE_OPTIONS_CAPABILITY ) ) {
+		return;
+	}
+	$result = get_transient( 'gitium_kept_merge_result_' . get_current_user_id() );
+	if ( $result ) {
+		delete_transient( 'gitium_kept_merge_result_' . get_current_user_id() );
+		list( $success, $message ) = $result; ?>
+		<div class="notice <?php echo $success ? 'notice-success' : 'notice-error'; ?>"><p>Gitium: <?php echo esc_html( $message ); ?></p></div>
+	<?php }
+
+	$kept = gitium_kept_merge_commits();
+	foreach ( $kept as $branch => $count ) :
+		$commits     = (array) $git->get_unmerged_commits( $branch );
+		$overwritten = $git->get_files_changed_on_both( $branch );
+		?>
+		<div class="notice notice-error">
+			<p><strong>Gitium: local commits of an interrupted merge were not merged.</strong></p>
+			<p>A merge was interrupted (e.g. the request took too long and was stopped by the server) and wasn't resumed within an hour. Its local commits were kept aside on the branch <code><?php echo esc_html( $branch ); ?></code> instead of being merged, because changes that old could overwrite newer changes of the remote repository.</p>
+				<ul>
+				<?php foreach ( $commits as $hash => $subject ) : ?>
+					<li><code><?php echo esc_html( substr( $hash, 0, 7 ) ); ?></code> <?php echo esc_html( $subject ); ?></li>
+				<?php endforeach; ?>
+				</ul>
+				<?php if ( $overwritten ) : ?>
+					<p>These files were changed on the remote repository since then. Merging replaces them with the versions of the kept commits:</p>
+					<ul>
+					<?php foreach ( $overwritten as $file ) : ?>
+						<li><code><?php echo esc_html( $file ); ?></code></li>
+					<?php endforeach; ?>
+					</ul>
+				<?php endif; ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="gitium_kept_merge_commits" />
+				<input type="hidden" name="branch" value="<?php echo esc_attr( $branch ); ?>" />
+				<?php wp_nonce_field( 'gitium_kept_merge_commits' ); ?>
+				<p><button type="submit" class="button-primary">Merge and push these commits</button></p>
+			</form>
+		</div>
+	<?php
+	endforeach;
+}
+add_action( GITIUM_ADMIN_NOTICES_ACTION, 'gitium_kept_merge_commits_notice' );
+
+// "Merge and push" button of the notice above
+function gitium_kept_merge_commits_action() {
+	if ( ! current_user_can( GITIUM_MANAGE_OPTIONS_CAPABILITY ) ) {
+		wp_die( 'Sorry, you are not allowed to do this.', 403 );
+	}
+	check_admin_referer( 'gitium_kept_merge_commits' );
+
+	// only a branch recorded as kept is accepted (see gitium_kept_merge_commits())
+	$branch = isset( $_POST['branch'] ) ? sanitize_text_field( wp_unslash( $_POST['branch'] ) ) : '';
+	gitium_load_deploy_key();
+	$result = gitium_merge_kept_commits( $branch );
+	set_transient( 'gitium_kept_merge_result_' . get_current_user_id(), $result, 5 * MINUTE_IN_SECONDS );
+	wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url() );
+	exit;
+}
+add_action( 'admin_post_gitium_kept_merge_commits', 'gitium_kept_merge_commits_action' );
 
 /*
  * Create a commit when a plugin is deleted through WP CLI.
