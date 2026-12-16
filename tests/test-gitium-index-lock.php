@@ -96,4 +96,45 @@ class Test_Gitium_Index_Lock extends Gitium_UnitTestCase {
 		$this->assertTrue( file_exists( $this->index_lock ) );
 		unlink( $this->index_lock );
 	}
+
+	/**
+	 * add() counted the lines of the output of `git add -n`, the error included: with the index.lock of a
+	 * git that is still running, the webhook went on to commit and died with "Could not commit local changes!"
+	 * instead of merging. Nothing is staged, so it must return 0 and keep the error of git.
+	 */
+	function test_add_returns_zero_with_recent_index_lock() {
+		global $git;
+
+		file_put_contents( $this->local_file, 'local' . PHP_EOL );
+		$this->_put_index_lock( 10 );
+
+		$this->assertTrue( $git->is_dirty() );
+		$this->assertSame( 0, $git->add() );
+		$this->assertContains( 'index.lock', (string) $git->get_last_error() );
+		unlink( $this->index_lock );
+
+		// once the lock is gone the same change is staged and counted
+		$this->assertSame( 1, $git->add() );
+		$this->assertNotEmpty( $git->commit( 'Commit after the index.lock is gone' ) );
+	}
+
+	/**
+	 * Only the files are counted, not the warnings git writes to stderr (the output is read with 2>&1)
+	 */
+	function test_add_counts_only_files() {
+		global $git;
+
+		$repo = escapeshellarg( dirname( WP_CONTENT_DIR ) );
+		$crlf = dirname( $this->local_file ) . '/crlf.txt';
+		$this->delete_on_teardown[] = $crlf;
+
+		file_put_contents( $this->local_file, 'local' . PHP_EOL );
+		file_put_contents( $crlf, "a\r\nb\r\n" );
+		exec( "cd $repo && git config core.autocrlf input" ); // `git add` warns that CRLF will be replaced
+		try {
+			$this->assertSame( 2, $git->add() );
+		} finally {
+			exec( "cd $repo && git config --unset core.autocrlf" );
+		}
+	}
 }

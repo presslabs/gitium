@@ -21,6 +21,14 @@
  * @package         Gitium
  */
 
+// The webhooks load WordPress with SHORTINIT, which stops before l10n.php: load it like core does on
+// its early error paths, so that the messages of Gitium don't die with "Call to undefined function
+// __()". Not a __() of our own: core loads l10n.php itself on some error paths (e.g.
+// wpdb::print_error()), which would then die with "Cannot redeclare __()" instead of the DB error.
+if ( ! function_exists( '__' ) && function_exists( 'wp_load_translations_early' ) ) {
+	wp_load_translations_early();
+}
+
 function gitium_error_log( $message ) {
 	if ( ! defined( 'WP_DEBUG' ) || ! WP_DEBUG ) { return; }
 	error_log( "gitium_error_log: $message" );
@@ -244,11 +252,23 @@ function gitium_ignore_path( $path ) {
 	return true;
 }
 
+// Every request must use the same lock file, or a merge can run beside another one, and the cherry-pick
+// of a running merge can be taken for the one of a killed merge. The webhook loads WordPress with
+// SHORTINIT, without the plugins: a 'gitium_lock_path' filter doesn't apply there. To change the path,
+// define GITIUM_LOCK_PATH in wp-config.php, which every request loads.
+function gitium_merge_lock_path() {
+	$path = defined( 'GITIUM_LOCK_PATH' ) ? GITIUM_LOCK_PATH : sys_get_temp_dir() . '/.gitium-lock';
+	return apply_filters( 'gitium_lock_path', $path );
+}
+
 if ( ! function_exists( 'gitium_acquire_merge_lock' ) ) :
 	// $timeout: seconds to wait for the lock, by default the request's max_execution_time - 5 (at least 10)
 	function gitium_acquire_merge_lock( $timeout = null ) {
-		$gitium_lock_path   = apply_filters( 'gitium_lock_path', sys_get_temp_dir().'/.gitium-lock' );
-		$gitium_lock_handle = fopen( $gitium_lock_path, 'w+' );
+		$gitium_lock_path   = gitium_merge_lock_path();
+		$gitium_lock_handle = @fopen( $gitium_lock_path, 'w+' );
+		if ( ! $gitium_lock_handle ) {
+			return false;
+		}
 
 		$lock_timeout    = ( null !== $timeout ) ? (int) $timeout
 			: ( intval( ini_get( 'max_execution_time' ) ) > 10 ? intval( ini_get( 'max_execution_time' ) ) - 5 : 10 );
@@ -275,28 +295,81 @@ if ( ! function_exists( 'gitium_release_merge_lock' ) ) :
 	}
 endif;
 
-// Merges the commits with remote and pushes them back
+/*
+ * Merges the commits with remote and pushes them back. $commits is the list of commits to merge, or a
+ * Closure that makes them and returns that list: it's called under the merge lock, so that no git
+ * command of another request (e.g. the auto-push of the next plugin of a bulk delete) runs while the
+ * local changes are committed, and a commit can't be made during the merge.
+ */
 function gitium_merge_and_push( $commits ) {
 	global $git;
 
-	$lock = gitium_acquire_merge_lock()
-		or trigger_error( 'Timeout when gitium lock was acquired', E_USER_WARNING );
+	// a short wait, so that the merge and the push have time to finish before the web request is
+	// killed; never merge without the lock, the merge is retried from WP-Cron instead
+	$lock = gitium_acquire_merge_lock( 10 );
+	if ( ! $lock ) {
+		$lock_path = gitium_merge_lock_path();
+		if ( ! @is_writable( $lock_path ) && ! @is_writable( dirname( $lock_path ) ) ) {
+			// e.g. open_basedir: retrying would never help
+			$git->set_last_error( "Could not open the Gitium lock file '$lock_path'" );
+			return false;
+		}
+		$git->set_last_error( 'Another Gitium merge is in progress, this one will be retried in a minute' );
+		gitium_schedule_merge_retry();
+		return false;
+	}
+
+	// no other merge is running: a cherry-pick in progress was left by a merge that was killed
+	if ( null === $git->recover_killed_merge() ) {
+		gitium_release_merge_lock( $lock );
+		gitium_retry_if_git_lock_held();
+		return false;
+	}
+
+	if ( $commits instanceof Closure ) {
+		$commits = (array) $commits();
+	}
 
 	if ( ! $git->fetch_ref() ) {
+		gitium_release_merge_lock( $lock );
+		gitium_retry_if_git_lock_held();
 		return false;
 	}
 
 	$merge_status = $git->merge_with_accept_mine( $commits );
 
+	// don't push a branch that wasn't merged: it would be rejected and hide the merge error.
+	// Push before releasing the lock: a merge waiting for it would otherwise fetch while this push
+	// is still on its way, rebuild these commits on the old remote branch and get its push rejected
+	// (or get this one rejected), leaving the local branch diverged from the remote.
+	$pushed = $merge_status && $git->push();
+
 	gitium_release_merge_lock( $lock );
 
-	// don't push a branch that wasn't merged: it would be rejected and hide the merge error
-	$pushed = $merge_status && $git->push();
 	if ( $pushed ) {
 		delete_option( 'gitium_push_pending' );
 		delete_transient( 'gitium_push_pending_check' );
+	} else {
+		gitium_retry_if_git_lock_held();
 	}
 	return $pushed;
+}
+
+/*
+ * A git command of another process held one of the locks of git, e.g. `.git/index.lock` of a commit made
+ * by WP-CLI outside the merge lock: the merge stopped cleanly, but nothing would merge again until the
+ * next deploy or update. Retry it from WP-Cron. A lock left by a killed git is removed after 10 minutes
+ * (see Git_Wrapper::remove_stale_locks()), so the retries end.
+ */
+function gitium_retry_if_git_lock_held() {
+	global $git;
+
+	$error = (string) $git->get_last_error();
+	if ( false === strpos( $error, ".lock': File exists" ) ) {
+		return;
+	}
+	error_log( 'gitium: the merge stopped on a git lock held by another process, it will be retried: ' . $error );
+	gitium_schedule_merge_retry();
 }
 
 /*
@@ -406,6 +479,131 @@ function gitium_remove_stale_maintenance_file() {
 		// "An automated WordPress update has failed to complete" nag for it
 		unset( $GLOBALS['upgrading'] );
 	}
+}
+
+/*
+ * Retries a merge that couldn't get the lock, from WP-Cron. The webhook loads WordPress with SHORTINIT,
+ * without WP-Cron: there, an option asks the next request that loads WordPress to schedule it.
+ */
+function gitium_schedule_merge_retry() {
+	if ( ! function_exists( 'wp_schedule_single_event' ) ) {
+		update_option( 'gitium_merge_retry', time() );
+		return;
+	}
+	if ( ! wp_next_scheduled( 'gitium_merge_retry' ) ) {
+		wp_schedule_single_event( time() + MINUTE_IN_SECONDS, 'gitium_merge_retry' );
+	}
+}
+
+function gitium_schedule_requested_merge_retry() {
+	if ( get_option( 'gitium_merge_retry' ) ) {
+		delete_option( 'gitium_merge_retry' );
+		gitium_schedule_merge_retry();
+	}
+}
+add_action( 'init', 'gitium_schedule_requested_merge_retry' );
+
+/*
+ * Commits the local changes and merges. The changes are committed by plugin and theme, like the auto-push
+ * does: a retried auto-push (e.g. a plugin deleted while another merge ran) keeps its commit messages.
+ */
+function gitium_merge_retry() {
+	global $git;
+
+	gitium_load_deploy_key();
+	$commits = function() {
+		return gitium_group_commit_modified_plugins_and_themes();
+	};
+	if ( gitium_merge_and_push( $commits ) ) {
+		error_log( 'gitium: the retried merge was pushed' );
+	} else {
+		error_log( 'gitium: the retried merge failed: ' . $git->get_last_error() );
+	}
+}
+add_action( 'gitium_merge_retry', 'gitium_merge_retry' );
+
+/*
+ * The local commits of a merge interrupted too long ago are kept on a 'merge_local-<UTC time>' branch,
+ * not merged (see Git_Wrapper::_restore_killed_merge()): an admin notice shows them until the branch is
+ * deleted. Runs from the webhook too (SHORTINIT): only options.
+ */
+function gitium_record_kept_merge_commits( $branch, $count ) {
+	$kept            = (array) get_option( 'gitium_kept_merge_commits', array() );
+	$kept[ $branch ] = (int) $count;
+	update_option( 'gitium_kept_merge_commits', $kept );
+}
+add_action( 'gitium_kept_interrupted_merge_commits', 'gitium_record_kept_merge_commits', 10, 2 );
+
+/*
+ * "Merge and push" button of the notice: merges the commits kept on $branch like "Merge & Push" does,
+ * their version winning on conflicts (accept-mine), then deletes the branch. The local changes are
+ * committed first and picked after them, as they are newer. Returns array( $success, $message ).
+ */
+function gitium_merge_kept_commits( $branch ) {
+	global $git;
+
+	$kept = gitium_kept_merge_commits();
+	if ( ! isset( $kept[ $branch ] ) ) {
+		return array( false, 'There are no kept commits on this branch.' );
+	}
+	$commits = $git->get_unmerged_commits( $branch );
+	if ( false === $commits ) {
+		return array( false, 'Could not read the kept commits: ' . $git->get_last_error() );
+	}
+
+	if ( ! gitium_enable_maintenance_mode() ) {
+		return array( false, 'Could not enable the maintenance mode.' );
+	}
+	$current_user = wp_get_current_user();
+	if ( $git->is_dirty() && $git->add() > 0 ) {
+		$commitmsg = sprintf( 'Merged changes from %s on %s', get_site_url(), date( 'm.d.Y' ) );
+		if ( ! $git->commit( $commitmsg, $current_user->display_name, $current_user->user_email ) ) {
+			gitium_disable_maintenance_mode();
+			return array( false, 'Could not commit the local changes: ' . $git->get_last_error() );
+		}
+	}
+	// the merge picks them in this order: the kept commits, then the newer local ones
+	$merged = gitium_merge_and_push( array_merge( array_keys( $commits ), array_reverse( $git->get_ahead_commits() ) ) );
+	gitium_disable_maintenance_mode();
+	if ( ! $merged ) {
+		return array( false, 'Merge failed: ' . $git->get_last_error() );
+	}
+
+	$git->delete_branch( $branch );
+	gitium_kept_merge_commits();
+	error_log( sprintf( "gitium: %s merged and pushed the %d kept commits of the '%s' branch", $current_user->user_login, count( $commits ), $branch ) );
+	return array( true, sprintf( 'The %d kept commits were merged and pushed.', count( $commits ) ) );
+}
+
+// The kept branches that still exist and have commits to merge: array( branch => number of commits ).
+// A branch whose changes are all on the local branch (e.g. merged by hand) is deleted: nothing is lost.
+function gitium_kept_merge_commits() {
+	global $git;
+
+	$kept = (array) get_option( 'gitium_kept_merge_commits', array() );
+	if ( empty( $kept ) ) {
+		return array();
+	}
+	$existing = array();
+	foreach ( $kept as $branch => $count ) {
+		if ( ! $git->branch_exists( $branch ) ) {
+			continue;
+		}
+		$unmerged = $git->get_unmerged_commits( $branch );
+		if ( array() === $unmerged && $git->delete_branch( $branch ) ) {
+			error_log( "gitium: deleted the '$branch' branch, its kept commits are merged" );
+			continue;
+		}
+		$existing[ $branch ] = ( false === $unmerged ) ? $count : count( $unmerged );
+	}
+	if ( count( $existing ) != count( $kept ) ) {
+		if ( empty( $existing ) ) {
+			delete_option( 'gitium_kept_merge_commits' );
+		} else {
+			update_option( 'gitium_kept_merge_commits', $existing );
+		}
+	}
+	return $existing;
 }
 
 /*
